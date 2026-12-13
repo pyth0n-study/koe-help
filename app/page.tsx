@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { getStatusCommand, isCancelCommand, isHelpCommand } from "../lib/voiceCommands.js";
 
 type Mode = "dish" | "hall" | "history" | "settings";
@@ -54,7 +54,125 @@ function formatDuration(milliseconds: number | null) {
   return seconds < 60 ? `${seconds}秒` : `${Math.floor(seconds / 60)}分${seconds % 60}秒`;
 }
 
+// API が 401 を返したらログイン画面に戻す。Home が起動時に差し替える。
+let handleUnauthorized = () => {};
+
+async function apiFetch(input: string, init?: RequestInit) {
+  const response = await fetch(input, init);
+  if (response.status === 401) handleUnauthorized();
+  return response;
+}
+
+type Gate = "checking" | "locked" | "unlocked" | "unconfigured" | "error";
+
 export default function Home() {
+  const [gate, setGate] = useState<Gate>("checking");
+
+  const checkSession = useCallback(async () => {
+    try {
+      const response = await fetch("/api/session", { cache: "no-store" });
+      if (!response.ok) throw new Error("session_check_failed");
+      const session = await response.json() as { configured: boolean; authenticated: boolean };
+      setGate(!session.configured ? "unconfigured" : session.authenticated ? "unlocked" : "locked");
+    } catch {
+      setGate("error");
+    }
+  }, []);
+
+  useEffect(() => {
+    handleUnauthorized = () => setGate("locked");
+    queueMicrotask(() => void checkSession());
+    return () => { handleUnauthorized = () => {}; };
+  }, [checkSession]);
+
+  const logout = async () => {
+    try { await fetch("/api/logout", { method: "POST" }); } finally {
+      localStorage.removeItem(STORAGE_KEY);
+      setGate("locked");
+    }
+  };
+
+  if (gate === "unlocked") return <StationApp onLogout={logout} />;
+  return <PasscodeGate gate={gate} onUnlocked={() => setGate("unlocked")} onRetry={checkSession} />;
+}
+
+function PasscodeGate({ gate, onUnlocked, onRetry }: { gate: Gate; onUnlocked: () => void; onRetry: () => void }) {
+  const [passcode, setPasscode] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!passcode || submitting) return;
+    setSubmitting(true);
+    setMessage(null);
+    try {
+      const response = await fetch("/api/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ passcode }),
+      });
+      if (response.ok) { setPasscode(""); onUnlocked(); return; }
+      const body = await response.json().catch(() => ({})) as { error?: string; remainingAttempts?: number; retryAfterSeconds?: number };
+      if (body.error === "too_many_attempts") {
+        setMessage(`入力の失敗が続いたため、${Math.ceil((body.retryAfterSeconds ?? 900) / 60)}分ほど待ってから試してください`);
+      } else if (body.error === "invalid_passcode") {
+        setMessage(`パスコードが違います（あと${body.remainingAttempts ?? 0}回）`);
+      } else if (body.error === "auth_not_configured") {
+        setMessage("サーバーにパスコードが設定されていません");
+      } else {
+        setMessage("ログインできませんでした。もう一度お試しください");
+      }
+      setPasscode("");
+    } catch {
+      setMessage("サーバーに接続できません。通信状況を確認してください");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <main className="app">
+      <header className="topbar">
+        <span className="brand"><span className="brand-mark">声</span><span>声ヘルプ</span></span>
+        <span className="prototype">PROTOTYPE 01</span>
+      </header>
+      <section className="console login-console">
+        <div className="console-head"><span>店舗スタッフ専用</span><span className="connection">未ログイン</span></div>
+        {gate === "checking" ? (
+          <p className="login-note">ログイン状態を確認しています…</p>
+        ) : gate === "unconfigured" ? (
+          <div className="login-body">
+            <small>SETUP REQUIRED</small>
+            <h2>パスコードが<br />未設定です</h2>
+            <p className="login-note">サーバーに店舗パスコード（STORE_PASSCODE）を設定してください。設定されるまで、誰も利用できません。</p>
+          </div>
+        ) : gate === "error" ? (
+          <div className="login-body">
+            <small>OFFLINE</small>
+            <h2>サーバーに<br />接続できません</h2>
+            <button className="login-submit" onClick={onRetry}>再接続する</button>
+          </div>
+        ) : (
+          <form className="login-body" onSubmit={submit}>
+            <small>STORE PASSCODE</small>
+            <h2>店舗パスコードを<br />入力してください</h2>
+            <label className="login-field">
+              <span>パスコード</span>
+              <input type="password" autoComplete="current-password" value={passcode} onChange={(event) => setPasscode(event.target.value)} autoFocus />
+            </label>
+            {message && <p className="login-error" role="alert">{message}</p>}
+            <button className="login-submit" type="submit" disabled={!passcode || submitting}>{submitting ? "確認しています…" : "入る"}</button>
+            <p className="login-note">この端末で一度入力すると、30日間はそのまま使えます。</p>
+          </form>
+        )}
+      </section>
+      <footer><span>KOE HELP / FIELD TEST</span><span>音声は保存されません</span></footer>
+    </main>
+  );
+}
+
+function StationApp({ onLogout }: { onLogout: () => void }) {
   const [mode, setMode] = useState<Mode>("dish");
   const [help, setHelp] = useState<HelpState>(INITIAL);
   const [listening, setListening] = useState(false);
@@ -79,7 +197,7 @@ export default function Home() {
     const mutationId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
     const payload = { ...next, mutationId };
     try {
-      const response = await fetch("/api/status", {
+      const response = await apiFetch("/api/status", {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
@@ -152,7 +270,7 @@ export default function Home() {
       try {
         const pending = localStorage.getItem(PENDING_KEY);
         if (pending) {
-          const retry = await fetch("/api/status", {
+          const retry = await apiFetch("/api/status", {
             method: "PUT",
             headers: { "content-type": "application/json" },
             body: pending,
@@ -166,7 +284,7 @@ export default function Home() {
           localStorage.removeItem(PENDING_KEY);
           setHasPending(false);
         }
-        const response = await fetch("/api/status", { cache: "no-store" });
+        const response = await apiFetch("/api/status", { cache: "no-store" });
         if (!response.ok) throw new Error("status_sync_failed");
         const remote = await response.json() as HelpState;
         if (!active) return;
@@ -195,7 +313,7 @@ export default function Home() {
     let active = true;
     const loadHistory = async () => {
       try {
-        const response = await fetch("/api/history", { cache: "no-store" });
+        const response = await apiFetch("/api/history", { cache: "no-store" });
         if (!response.ok) throw new Error("history_load_failed");
         const data = await response.json() as HistoryData;
         if (active) setHistory(data);
@@ -218,7 +336,7 @@ export default function Home() {
     let active = true;
     const loadSettings = async () => {
       try {
-        const response = await fetch("/api/settings", { cache: "no-store" });
+        const response = await apiFetch("/api/settings", { cache: "no-store" });
         if (!response.ok) return;
         const remote = await response.json() as AppSettings;
         if (active) setSettings(remote);
@@ -263,7 +381,7 @@ export default function Home() {
   const saveSettings = async () => {
     setSettingsSaved(false);
     try {
-      const response = await fetch("/api/settings", {
+      const response = await apiFetch("/api/settings", {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(settings),
@@ -576,6 +694,7 @@ export default function Home() {
             </label>
           </div>
           <button className="save-settings" onClick={saveSettings}>{settingsSaved ? "保存しました" : "設定を保存する"}</button>
+          <button className="logout-button" onClick={onLogout}>この端末からログアウト</button>
           <div className="command-guide"><b>現在の音声コマンド</b><span>ステータス青</span><span>ステータス黄色</span><span>ステータス赤</span><span>ホールヘルプ</span></div>
         </section>
       )}

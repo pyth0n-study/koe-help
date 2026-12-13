@@ -97,16 +97,27 @@ npm run test:voice
 
 ```powershell
 npm install
+Copy-Item .dev.vars.example .dev.vars
 npm run dev
 ```
 
-表示された `http://localhost:3000` をブラウザで開きます。
+`.dev.vars` の `STORE_PASSCODE` を好きなパスコードに書き換えてから起動し、表示された `http://localhost:3000` をブラウザで開きます。
+
+## 認証
+
+店舗共通のパスコードを知っているスタッフだけが使えます。
+
+- 各端末で最初に一度パスコードを入力すると、30日間ログイン状態が続きます（HttpOnly Cookie）
+- パスコードを5回続けて間違えると、その接続元からは15分間ログインできません
+- パスコードを変更すると、すべての端末がログアウトされます
+- パスコードが未設定のときは、誰も利用できません
+- 公開時は `npx wrangler secret put STORE_PASSCODE` でパスコードを設定します（`.dev.vars` はコミットしません）
 
 ### 品質確認
 
 ```powershell
 npm run lint
-npm run test:voice
+npm test
 npm run build
 ```
 

@@ -41,3 +41,8 @@ next-env.d.ts
 /outputs/
 /work/
 
+
+# local Worker secrets
+.dev.vars
+.dev.vars.*
+!.dev.vars.example

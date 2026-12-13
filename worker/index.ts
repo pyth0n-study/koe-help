@@ -1,10 +1,23 @@
 /** Cloudflare Worker entry point for the vinext-starter template. */
 import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } from "vinext/server/image-optimization";
 import handler from "vinext/server/app-router-entry";
+import {
+  LOGIN_LOCK_WINDOW_MS,
+  MAX_LOGIN_FAILURES,
+  SESSION_COOKIE,
+  clearedSessionCookie,
+  createSessionToken,
+  readCookie,
+  sessionCookie,
+  verifyPasscode,
+  verifySessionToken,
+} from "../lib/auth.js";
 
 interface Env {
   ASSETS: Fetcher;
   DB: D1Database;
+  /** 店舗共通パスコード。ローカルでは .dev.vars、公開時は `wrangler secret put` で設定する。 */
+  STORE_PASSCODE?: string;
   IMAGES: {
     input(stream: ReadableStream): {
       transform(options: Record<string, unknown>): {
@@ -25,13 +38,94 @@ interface ExecutionContext {
 // dangerouslyAllowSVG: true in next.config.js and uncomment below:
 // const imageConfig: ImageConfig = { dangerouslyAllowSVG: true };
 
+const jsonHeaders = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+
+function json(body: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), { status, headers: { ...jsonHeaders, ...extraHeaders } });
+}
+
+function storePasscode(env: Env) {
+  const passcode = env.STORE_PASSCODE?.trim();
+  return passcode ? passcode : null;
+}
+
+async function isAuthenticated(request: Request, env: Env) {
+  const passcode = storePasscode(env);
+  if (!passcode) return false;
+  return verifySessionToken(readCookie(request.headers.get("cookie"), SESSION_COOKIE), passcode);
+}
+
+async function handleAuth(request: Request, env: Env, url: URL): Promise<Response> {
+  const passcode = storePasscode(env);
+  const secure = url.protocol === "https:";
+
+  if (url.pathname === "/api/session" && request.method === "GET") {
+    return json({ configured: Boolean(passcode), authenticated: await isAuthenticated(request, env) });
+  }
+
+  if (url.pathname === "/api/logout" && request.method === "POST") {
+    return json({ authenticated: false }, 200, { "set-cookie": clearedSessionCookie(secure) });
+  }
+
+  if (url.pathname === "/api/login" && request.method === "POST") {
+    if (!passcode) return json({ error: "auth_not_configured" }, 503);
+
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS login_attempts (
+      client_key TEXT PRIMARY KEY,
+      failures INTEGER NOT NULL,
+      window_start INTEGER NOT NULL
+    )`).run();
+    const clientKey = request.headers.get("cf-connecting-ip") ?? "local";
+    const now = Date.now();
+    const attempt = await env.DB.prepare("SELECT failures, window_start AS windowStart FROM login_attempts WHERE client_key = ?")
+      .bind(clientKey).first<{ failures: number; windowStart: number }>();
+    const inWindow = attempt && now - attempt.windowStart < LOGIN_LOCK_WINDOW_MS;
+    if (inWindow && attempt.failures >= MAX_LOGIN_FAILURES) {
+      const retryAfter = Math.ceil((attempt.windowStart + LOGIN_LOCK_WINDOW_MS - now) / 1000);
+      return json({ error: "too_many_attempts", retryAfterSeconds: retryAfter }, 429, { "retry-after": String(retryAfter) });
+    }
+
+    let input: unknown = null;
+    try {
+      input = (await request.json() as { passcode?: unknown }).passcode;
+    } catch { /* 不正な本文は誤ったパスコードとして扱う */ }
+
+    if (!(await verifyPasscode(input, passcode))) {
+      await env.DB.prepare(`INSERT INTO login_attempts (client_key, failures, window_start) VALUES (?, 1, ?)
+        ON CONFLICT(client_key) DO UPDATE SET
+          failures = CASE WHEN ? - login_attempts.window_start < ? THEN login_attempts.failures + 1 ELSE 1 END,
+          window_start = CASE WHEN ? - login_attempts.window_start < ? THEN login_attempts.window_start ELSE excluded.window_start END`)
+        .bind(clientKey, now, now, LOGIN_LOCK_WINDOW_MS, now, LOGIN_LOCK_WINDOW_MS).run();
+      const failures = inWindow ? attempt.failures + 1 : 1;
+      return json({ error: "invalid_passcode", remainingAttempts: Math.max(0, MAX_LOGIN_FAILURES - failures) }, 401);
+    }
+
+    await env.DB.prepare("DELETE FROM login_attempts WHERE client_key = ?").bind(clientKey).run();
+    const token = await createSessionToken(passcode, now);
+    return json({ authenticated: true }, 200, { "set-cookie": sessionCookie(token, secure) });
+  }
+
+  return json({ error: "method_not_allowed" }, 405);
+}
+
 const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
+    if (url.pathname === "/api/session" || url.pathname === "/api/login" || url.pathname === "/api/logout") {
+      try {
+        return await handleAuth(request, env, url);
+      } catch {
+        return json({ error: "auth_error" }, 500);
+      }
+    }
+
     if (url.pathname === "/api/status" || url.pathname === "/api/history" || url.pathname === "/api/settings") {
+      if (!(await isAuthenticated(request, env))) {
+        return json({ error: storePasscode(env) ? "unauthorized" : "auth_not_configured" }, 401);
+      }
       const allowedStatuses = new Set(["idle", "busy", "critical", "waiting", "claimed"]);
-      const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+      const headers = jsonHeaders;
       try {
         await env.DB.batch([
           env.DB.prepare(`CREATE TABLE IF NOT EXISTS station_status (

@@ -1,0 +1,2 @@
+# .dev.vars にコピーして使う。公開時は `npx wrangler secret put STORE_PASSCODE` で設定する。
+STORE_PASSCODE=change-me
