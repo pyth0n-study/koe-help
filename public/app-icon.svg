@@ -1,0 +1,7 @@
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+  <rect width="512" height="512" rx="104" fill="#171812"/>
+  <circle cx="256" cy="256" r="172" fill="none" stroke="#34372d" stroke-width="4"/>
+  <circle cx="256" cy="256" r="132" fill="none" stroke="#55594a" stroke-width="4"/>
+  <rect x="116" y="116" width="280" height="280" rx="72" fill="#c7ff12"/>
+  <text x="256" y="328" text-anchor="middle" font-family="sans-serif" font-size="202" font-weight="900" fill="#171812">声</text>
+</svg>

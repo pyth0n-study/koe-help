@@ -5,6 +5,8 @@ import handler from "vinext/server/app-router-entry";
 interface Env {
   ASSETS: Fetcher;
   DB: D1Database;
+  ACCESS_CODE?: string;
+  SESSION_SECRET?: string;
   IMAGES: {
     input(stream: ReadableStream): {
       transform(options: Record<string, unknown>): {
@@ -19,6 +21,71 @@ interface ExecutionContext {
   passThroughOnException(): void;
 }
 
+const SESSION_COOKIE = "__Host-koehelp_session";
+const SESSION_DURATION_SECONDS = 12 * 60 * 60;
+
+function readCookie(request: Request, name: string) {
+  const cookie = request.headers.get("cookie") ?? "";
+  for (const part of cookie.split(";")) {
+    const [key, ...value] = part.trim().split("=");
+    if (key === name) return value.join("=");
+  }
+  return null;
+}
+
+function constantTimeEqual(left: string, right: string) {
+  const encoder = new TextEncoder();
+  const leftBytes = encoder.encode(left);
+  const rightBytes = encoder.encode(right);
+  let mismatch = leftBytes.length ^ rightBytes.length;
+  const length = Math.max(leftBytes.length, rightBytes.length);
+  for (let index = 0; index < length; index += 1) {
+    mismatch |= (leftBytes[index] ?? 0) ^ (rightBytes[index] ?? 0);
+  }
+  return mismatch === 0;
+}
+
+function toBase64Url(bytes: Uint8Array) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+async function signSession(expiresAt: number, secret: string) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(String(expiresAt)));
+  return `${expiresAt}.${toBase64Url(new Uint8Array(signature))}`;
+}
+
+async function hasValidSession(request: Request, secret?: string) {
+  if (!secret) return false;
+  const token = readCookie(request, SESSION_COOKIE);
+  if (!token) return false;
+  const [expiresText, suppliedSignature] = token.split(".");
+  const expiresAt = Number(expiresText);
+  if (!expiresText || !suppliedSignature || !Number.isFinite(expiresAt) || Date.now() >= expiresAt) return false;
+  const expected = await signSession(expiresAt, secret);
+  const expectedSignature = expected.split(".")[1];
+  return constantTimeEqual(suppliedSignature, expectedSignature);
+}
+
+function json(data: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
+
 // Image security config. SVG sources with .svg extension auto-skip the
 // optimization endpoint on the client side (served directly, no proxy).
 // To route SVGs through the optimizer (with security headers), set
@@ -29,7 +96,49 @@ const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
+    if (url.pathname === "/api/auth") {
+      if (request.method === "GET") {
+        return json({ authenticated: await hasValidSession(request, env.SESSION_SECRET) });
+      }
+      if (request.method === "POST") {
+        if (!env.ACCESS_CODE || !env.SESSION_SECRET) {
+          return json({ error: "auth_not_configured" }, 503);
+        }
+        if (request.headers.get("origin") !== url.origin) {
+          return json({ error: "invalid_origin" }, 403);
+        }
+        const body = await request.json() as { code?: string };
+        if (!body.code || !constantTimeEqual(body.code, env.ACCESS_CODE)) {
+          return json({ error: "invalid_code" }, 401);
+        }
+        const expiresAt = Date.now() + SESSION_DURATION_SECONDS * 1000;
+        const token = await signSession(expiresAt, env.SESSION_SECRET);
+        return json(
+          { authenticated: true },
+          200,
+          { "set-cookie": `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_DURATION_SECONDS}` },
+        );
+      }
+      if (request.method === "DELETE") {
+        if (request.headers.get("origin") !== url.origin) {
+          return json({ error: "invalid_origin" }, 403);
+        }
+        return json(
+          { authenticated: false },
+          200,
+          { "set-cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0` },
+        );
+      }
+      return json({ error: "method_not_allowed" }, 405);
+    }
+
     if (url.pathname === "/api/status" || url.pathname === "/api/history" || url.pathname === "/api/settings") {
+      if (!(await hasValidSession(request, env.SESSION_SECRET))) {
+        return json({ error: "authentication_required" }, 401);
+      }
+      if (request.method !== "GET" && request.headers.get("origin") !== url.origin) {
+        return json({ error: "invalid_origin" }, 403);
+      }
       const allowedStatuses = new Set(["idle", "busy", "critical", "waiting", "claimed"]);
       const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
       try {
@@ -204,4 +313,3 @@ const worker = {
 };
 
 export default worker;
-

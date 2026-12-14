@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { getStatusCommand, isCancelCommand, isHelpCommand } from "../lib/voiceCommands.js";
 
 type Mode = "dish" | "hall" | "history" | "settings";
@@ -14,6 +14,10 @@ type HelpState = {
 };
 
 type SpeechRecognitionEventLike = { results: ArrayLike<{ 0: { transcript: string } }> };
+type BeforeInstallPromptEventLike = Event & {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+};
 type HistoryEvent = { id: number; action: string; status: string; responseMs: number | null; createdAt: number };
 type HistoryData = {
   events: HistoryEvent[];
@@ -55,6 +59,11 @@ function formatDuration(milliseconds: number | null) {
 }
 
 export default function Home() {
+  const [authState, setAuthState] = useState<"checking" | "authenticated" | "anonymous">("checking");
+  const [accessCode, setAccessCode] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [signingIn, setSigningIn] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEventLike | null>(null);
   const [mode, setMode] = useState<Mode>("dish");
   const [help, setHelp] = useState<HelpState>(INITIAL);
   const [listening, setListening] = useState(false);
@@ -74,6 +83,71 @@ export default function Home() {
   const helpRef = useRef<HelpState>(INITIAL);
   const previousRevisionRef = useRef<number | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    const checkSession = async () => {
+      try {
+        const response = await fetch("/api/auth", { cache: "no-store" });
+        const result = await response.json() as { authenticated?: boolean };
+        if (active) setAuthState(result.authenticated ? "authenticated" : "anonymous");
+      } catch {
+        if (active) setAuthState("anonymous");
+      }
+    };
+    void checkSession();
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if ("serviceWorker" in navigator) {
+      void navigator.serviceWorker.register("/sw.js");
+    }
+    const captureInstallPrompt = (event: Event) => {
+      event.preventDefault();
+      setInstallPrompt(event as BeforeInstallPromptEventLike);
+    };
+    window.addEventListener("beforeinstallprompt", captureInstallPrompt);
+    return () => window.removeEventListener("beforeinstallprompt", captureInstallPrompt);
+  }, []);
+
+  const signIn = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!accessCode.trim() || signingIn) return;
+    setSigningIn(true);
+    setAuthError("");
+    try {
+      const response = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: accessCode }),
+      });
+      if (!response.ok) {
+        setAuthError(response.status === 401 ? "合言葉が違います。もう一度確認してください。" : "認証できませんでした。時間をおいて再度お試しください。");
+        return;
+      }
+      setAccessCode("");
+      setAuthState("authenticated");
+    } catch {
+      setAuthError("通信できませんでした。接続を確認してください。");
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const signOut = async () => {
+    try { await fetch("/api/auth", { method: "DELETE" }); } catch { /* Cookie is also cleared after expiry. */ }
+    setAuthState("anonymous");
+    setHelp(INITIAL);
+    setMode("dish");
+  };
+
+  const installApp = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    await installPrompt.userChoice;
+    setInstallPrompt(null);
+  };
+
   const persistHelp = useCallback(async (next: HelpState) => {
     writingRef.current = true;
     const mutationId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
@@ -84,6 +158,7 @@ export default function Home() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
       });
+      if (response.status === 401) setAuthState("anonymous");
       if (!response.ok) throw new Error("status_update_failed");
       const saved = await response.json() as HelpState;
       setHelp(saved);
@@ -130,6 +205,7 @@ export default function Home() {
   }, [updateHelp]);
 
   useEffect(() => {
+    if (authState !== "authenticated") return;
     const saved = localStorage.getItem(STORAGE_KEY);
     const pendingAtStart = localStorage.getItem(PENDING_KEY);
     if (pendingAtStart) queueMicrotask(() => setHasPending(true));
@@ -157,6 +233,7 @@ export default function Home() {
             headers: { "content-type": "application/json" },
             body: pending,
           });
+          if (retry.status === 401) { setAuthState("anonymous"); return; }
           if (!retry.ok) throw new Error("pending_sync_failed");
           const savedPending = await retry.json() as HelpState;
           if (!active) return;
@@ -167,6 +244,7 @@ export default function Home() {
           setHasPending(false);
         }
         const response = await fetch("/api/status", { cache: "no-store" });
+        if (response.status === 401) { setAuthState("anonymous"); return; }
         if (!response.ok) throw new Error("status_sync_failed");
         const remote = await response.json() as HelpState;
         if (!active) return;
@@ -188,14 +266,15 @@ export default function Home() {
       window.clearInterval(timer);
       window.clearInterval(syncTimer);
     };
-  }, []);
+  }, [authState]);
 
   useEffect(() => {
-    if (mode !== "history") return;
+    if (authState !== "authenticated" || mode !== "history") return;
     let active = true;
     const loadHistory = async () => {
       try {
         const response = await fetch("/api/history", { cache: "no-store" });
+        if (response.status === 401) { setAuthState("anonymous"); return; }
         if (!response.ok) throw new Error("history_load_failed");
         const data = await response.json() as HistoryData;
         if (active) setHistory(data);
@@ -206,7 +285,7 @@ export default function Home() {
     void loadHistory();
     const timer = window.setInterval(loadHistory, 5000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [mode]);
+  }, [authState, mode]);
 
   useEffect(() => {
     queueMicrotask(() => setNotificationPermission("Notification" in window ? Notification.permission : "unsupported"));
@@ -215,10 +294,12 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    if (authState !== "authenticated") return;
     let active = true;
     const loadSettings = async () => {
       try {
         const response = await fetch("/api/settings", { cache: "no-store" });
+        if (response.status === 401) { setAuthState("anonymous"); return; }
         if (!response.ok) return;
         const remote = await response.json() as AppSettings;
         if (active) setSettings(remote);
@@ -227,7 +308,7 @@ export default function Home() {
     void loadSettings();
     const timer = window.setInterval(loadSettings, 10000);
     return () => { active = false; window.clearInterval(timer); };
-  }, []);
+  }, [authState]);
 
   useEffect(() => {
     const titles: Record<HelpState["status"], string> = {
@@ -268,6 +349,7 @@ export default function Home() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(settings),
       });
+      if (response.status === 401) { setAuthState("anonymous"); return; }
       if (!response.ok) throw new Error("settings_save_failed");
       setSettings(await response.json() as AppSettings);
       localStorage.setItem("koehelp-vibration", String(vibrationEnabled));
@@ -377,13 +459,56 @@ export default function Home() {
   const isStale = Boolean(help.requestedAt && now - help.requestedAt >= staleLimit && responseState !== "coming");
   const statusClock = formatClock(help.requestedAt);
 
+  if (authState !== "authenticated") {
+    return (
+      <main className="access-shell">
+        <section className="access-card" aria-live="polite">
+          <div className="access-brand"><span className="brand-mark">声</span><span>声ヘルプ</span></div>
+          {authState === "checking" ? (
+            <div className="access-checking">
+              <span className="access-spinner" aria-hidden="true" />
+              <p>端末を確認しています…</p>
+            </div>
+          ) : (
+            <>
+              <small>STAFF ACCESS</small>
+              <h1>店舗の合言葉を<br />入力してください</h1>
+              <p>洗い場とホールのスタッフだけが利用できます。</p>
+              <form onSubmit={signIn}>
+                <label htmlFor="access-code">合言葉</label>
+                <input
+                  id="access-code"
+                  type="password"
+                  value={accessCode}
+                  onChange={(event) => setAccessCode(event.target.value)}
+                  autoComplete="current-password"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  inputMode="text"
+                  placeholder="合言葉を入力"
+                  autoFocus
+                />
+                {authError && <p className="access-error" role="alert">{authError}</p>}
+                <button type="submit" disabled={signingIn || !accessCode.trim()}>{signingIn ? "確認中…" : "利用を開始する"}</button>
+              </form>
+              <p className="access-note">合言葉が分からない場合は、店舗の管理者に確認してください。</p>
+            </>
+          )}
+        </section>
+      </main>
+    );
+  }
+
   return (
     <main className={`app ${help.status === "waiting" ? "is-alert" : ""}`}>
       <header className="topbar">
         <a className="brand" href="#top" aria-label="声ヘルプ ホーム">
           <span className="brand-mark">声</span><span>声ヘルプ</span>
         </a>
-        <span className="prototype">PROTOTYPE 01</span>
+        <div className="topbar-actions">
+          {installPrompt && <button className="install-button" onClick={installApp}>アプリに追加</button>}
+          <button className="signout-button" onClick={signOut}>ログアウト</button>
+        </div>
       </header>
 
       <section className="hero" id="top">
@@ -446,7 +571,7 @@ export default function Home() {
           <p className="heard">認識結果　{heard}</p>
 
           <div className="test-actions">
-            <span>テスト操作</span>
+            <span>手動操作</span>
             <div className="status-buttons">
               <button onClick={() => updateStatus("idle")}>青</button>
               <button onClick={() => updateStatus("busy")}>黄</button>
@@ -580,8 +705,7 @@ export default function Home() {
         </section>
       )}
 
-      <footer><span>KOE HELP / FIELD TEST</span><span>音声は保存されません</span></footer>
+      <footer><span>KOE HELP / STAFF TOOL</span><span>音声は保存されません</span></footer>
     </main>
   );
 }
-

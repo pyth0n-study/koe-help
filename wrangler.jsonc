@@ -1,0 +1,14 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "koe-help",
+  "account_id": "4063c9fb66ff3c72bcef229a810a24e0",
+  "compatibility_date": "2026-05-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "koe-help-db",
+      "database_id": "0626f400-9d46-415c-9f4f-c28919f2e895"
+    }
+  ]
+}
