@@ -1,0 +1,4 @@
+# .dev.vars にコピーして値を書き換える。本番とは別の値にすること。
+# 公開時は `npx wrangler secret put ACCESS_CODE` と `npx wrangler secret put SESSION_SECRET` で設定する。
+ACCESS_CODE=change-me
+SESSION_SECRET=長いランダムな文字列にする

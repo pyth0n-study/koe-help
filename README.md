@@ -97,16 +97,50 @@ npm run test:voice
 
 ```powershell
 npm install
+Copy-Item .dev.vars.example .dev.vars
 npm run dev
 ```
 
-表示された `http://localhost:3000` をブラウザで開きます。
+`.dev.vars` の `ACCESS_CODE`（合言葉）と `SESSION_SECRET`（署名用の長いランダムな文字列）を書き換えてから起動し、表示された `http://localhost:3000` をブラウザで開きます。
+
+## 認証
+
+店舗の合言葉を知っているスタッフだけが使えます。
+
+- 各端末で合言葉を入力すると、12時間ログイン状態が続きます（署名付きの HttpOnly・Secure・SameSite=Strict Cookie）
+- 合言葉を5回続けて間違えると、その接続元からは15分間ログインできません
+- ログインやログアウトは、同じサイトからの送信だけを受け付けます（Origin の確認）
+- `SESSION_SECRET` を変更すると、すべての端末がログアウトされます
+- 合言葉や署名鍵が未設定のときは、誰も利用できません
+- `.dev.vars` はコミットしません
+
+## スマホでの利用
+
+- ホーム画面に追加すると、アプリのように起動できます（Web App Manifest・アイコン）
+- 通信が切れているときは、オフライン用の画面を表示します（Service Worker）
+
+## 公開（Cloudflare Workers）
+
+設定は `wrangler.jsonc` にあります。初回だけ Cloudflare にログインし、合言葉と署名鍵を設定します。
+
+```powershell
+npx wrangler login
+npx wrangler secret put ACCESS_CODE
+npx wrangler secret put SESSION_SECRET
+```
+
+更新するときは、ビルドしてから公開します。
+
+```powershell
+npm run build
+npx wrangler deploy
+```
 
 ### 品質確認
 
 ```powershell
 npm run lint
-npm run test:voice
+npm test
 npm run build
 ```
 

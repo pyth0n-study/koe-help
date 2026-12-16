@@ -1,6 +1,18 @@
 /** Cloudflare Worker entry point for the vinext-starter template. */
 import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } from "vinext/server/image-optimization";
 import handler from "vinext/server/app-router-entry";
+import {
+  LOGIN_LOCK_WINDOW_MS,
+  MAX_LOGIN_FAILURES,
+  SESSION_DURATION_SECONDS,
+  SESSION_COOKIE,
+  clearedSessionCookie,
+  readCookie,
+  sessionCookie,
+  signSession,
+  verifyAccessCode,
+  verifySession,
+} from "../lib/auth.js";
 
 interface Env {
   ASSETS: Fetcher;
@@ -21,58 +33,8 @@ interface ExecutionContext {
   passThroughOnException(): void;
 }
 
-const SESSION_COOKIE = "__Host-koehelp_session";
-const SESSION_DURATION_SECONDS = 12 * 60 * 60;
-
-function readCookie(request: Request, name: string) {
-  const cookie = request.headers.get("cookie") ?? "";
-  for (const part of cookie.split(";")) {
-    const [key, ...value] = part.trim().split("=");
-    if (key === name) return value.join("=");
-  }
-  return null;
-}
-
-function constantTimeEqual(left: string, right: string) {
-  const encoder = new TextEncoder();
-  const leftBytes = encoder.encode(left);
-  const rightBytes = encoder.encode(right);
-  let mismatch = leftBytes.length ^ rightBytes.length;
-  const length = Math.max(leftBytes.length, rightBytes.length);
-  for (let index = 0; index < length; index += 1) {
-    mismatch |= (leftBytes[index] ?? 0) ^ (rightBytes[index] ?? 0);
-  }
-  return mismatch === 0;
-}
-
-function toBase64Url(bytes: Uint8Array) {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-async function signSession(expiresAt: number, secret: string) {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(String(expiresAt)));
-  return `${expiresAt}.${toBase64Url(new Uint8Array(signature))}`;
-}
-
 async function hasValidSession(request: Request, secret?: string) {
-  if (!secret) return false;
-  const token = readCookie(request, SESSION_COOKIE);
-  if (!token) return false;
-  const [expiresText, suppliedSignature] = token.split(".");
-  const expiresAt = Number(expiresText);
-  if (!expiresText || !suppliedSignature || !Number.isFinite(expiresAt) || Date.now() >= expiresAt) return false;
-  const expected = await signSession(expiresAt, secret);
-  const expectedSignature = expected.split(".")[1];
-  return constantTimeEqual(suppliedSignature, expectedSignature);
+  return verifySession(readCookie(request.headers.get("cookie"), SESSION_COOKIE), secret);
 }
 
 function json(data: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
@@ -107,17 +69,40 @@ const worker = {
         if (request.headers.get("origin") !== url.origin) {
           return json({ error: "invalid_origin" }, 403);
         }
-        const body = await request.json() as { code?: string };
-        if (!body.code || !constantTimeEqual(body.code, env.ACCESS_CODE)) {
-          return json({ error: "invalid_code" }, 401);
+        // 合言葉の総当たりを防ぐため、同じ接続元からの失敗が続いたら一定時間止める。
+        await env.DB.prepare(`CREATE TABLE IF NOT EXISTS login_attempts (
+          client_key TEXT PRIMARY KEY,
+          failures INTEGER NOT NULL,
+          window_start INTEGER NOT NULL
+        )`).run();
+        const clientKey = request.headers.get("cf-connecting-ip") ?? "local";
+        const now = Date.now();
+        const attempt = await env.DB.prepare("SELECT failures, window_start AS windowStart FROM login_attempts WHERE client_key = ?")
+          .bind(clientKey).first<{ failures: number; windowStart: number }>();
+        const inWindow = Boolean(attempt && now - attempt.windowStart < LOGIN_LOCK_WINDOW_MS);
+        if (attempt && inWindow && attempt.failures >= MAX_LOGIN_FAILURES) {
+          const retryAfter = Math.ceil((attempt.windowStart + LOGIN_LOCK_WINDOW_MS - now) / 1000);
+          return json({ error: "too_many_attempts", retryAfterSeconds: retryAfter }, 429, { "retry-after": String(retryAfter) });
         }
-        const expiresAt = Date.now() + SESSION_DURATION_SECONDS * 1000;
-        const token = await signSession(expiresAt, env.SESSION_SECRET);
-        return json(
-          { authenticated: true },
-          200,
-          { "set-cookie": `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_DURATION_SECONDS}` },
-        );
+
+        let code: unknown = null;
+        try {
+          code = (await request.json() as { code?: unknown }).code;
+        } catch { /* 不正な本文は誤った合言葉として扱う */ }
+
+        if (!verifyAccessCode(code, env.ACCESS_CODE)) {
+          await env.DB.prepare(`INSERT INTO login_attempts (client_key, failures, window_start) VALUES (?, 1, ?)
+            ON CONFLICT(client_key) DO UPDATE SET
+              failures = CASE WHEN ? - login_attempts.window_start < ? THEN login_attempts.failures + 1 ELSE 1 END,
+              window_start = CASE WHEN ? - login_attempts.window_start < ? THEN login_attempts.window_start ELSE excluded.window_start END`)
+            .bind(clientKey, now, now, LOGIN_LOCK_WINDOW_MS, now, LOGIN_LOCK_WINDOW_MS).run();
+          const failures = attempt && inWindow ? attempt.failures + 1 : 1;
+          return json({ error: "invalid_code", remainingAttempts: Math.max(0, MAX_LOGIN_FAILURES - failures) }, 401);
+        }
+
+        await env.DB.prepare("DELETE FROM login_attempts WHERE client_key = ?").bind(clientKey).run();
+        const token = await signSession(Date.now() + SESSION_DURATION_SECONDS * 1000, env.SESSION_SECRET);
+        return json({ authenticated: true }, 200, { "set-cookie": sessionCookie(token) });
       }
       if (request.method === "DELETE") {
         if (request.headers.get("origin") !== url.origin) {
@@ -126,7 +111,7 @@ const worker = {
         return json(
           { authenticated: false },
           200,
-          { "set-cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0` },
+          { "set-cookie": clearedSessionCookie() },
         );
       }
       return json({ error: "method_not_allowed" }, 405);

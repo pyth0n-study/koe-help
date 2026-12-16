@@ -9,9 +9,10 @@
     "dev": "vinext dev",
     "build": "vinext build",
     "start": "vinext start",
-    "test": "npm run test:voice",
-    "check": "npm run lint && npm run test:voice && npm run build",
+    "test": "npm run test:voice && npm run test:auth",
+    "check": "npm run lint && npm test && npm run build",
     "test:voice": "node --test --experimental-test-isolation=none tests/voice-commands.test.mjs",
+    "test:auth": "node --test --experimental-test-isolation=none tests/auth.test.mjs",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next --ignore-pattern work --ignore-pattern outputs",
     "db:generate": "drizzle-kit generate"
   },

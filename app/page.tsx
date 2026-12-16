@@ -122,7 +122,14 @@ export default function Home() {
         body: JSON.stringify({ code: accessCode }),
       });
       if (!response.ok) {
-        setAuthError(response.status === 401 ? "合言葉が違います。もう一度確認してください。" : "認証できませんでした。時間をおいて再度お試しください。");
+        const result = await response.json().catch(() => ({})) as { remainingAttempts?: number; retryAfterSeconds?: number };
+        if (response.status === 429) {
+          setAuthError(`入力の失敗が続いたため、${Math.ceil((result.retryAfterSeconds ?? 900) / 60)}分ほど待ってから再度お試しください。`);
+        } else if (response.status === 401) {
+          setAuthError(`合言葉が違います。もう一度確認してください。${typeof result.remainingAttempts === "number" ? `（あと${result.remainingAttempts}回）` : ""}`);
+        } else {
+          setAuthError("認証できませんでした。時間をおいて再度お試しください。");
+        }
         return;
       }
       setAccessCode("");
